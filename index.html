@@ -124,13 +124,20 @@
       white-space: nowrap;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
       z-index: 25;
-      pointer-events: none;
+      pointer-events: auto;
+      cursor: pointer;
+      touch-action: manipulation;
       opacity: 1;
       transition: opacity 0.35s ease, transform 0.35s ease;
     }
 
+    #music-toast:active {
+      transform: translateX(-50%) scale(0.96);
+    }
+
     #music-toast.hide {
       opacity: 0;
+      pointer-events: none;
       transform: translate(-50%, -10px);
     }
 
@@ -296,12 +303,12 @@
   <!-- Thông báo lỗi thân thiện -->
   <div id="error"></div>
 
-  <!-- Nhạc nền dùng đường dẫn tương đối cho GitHub Pages -->
-  <audio id="bg-music" loop preload="auto" playsinline>
+  <!-- Nhạc nền dùng đường dẫn tương đối cho GitHub Pages (thử tự phát ngay khi mở trang) -->
+  <audio id="bg-music" autoplay loop preload="auto" playsinline webkit-playsinline>
     <source src="./GTok-music-7547D1ED-CE23-45A1-9AF8-2314900F20F7.mp3" type="audio/mpeg" />
     <source src="./music.mp3" type="audio/mpeg" />
   </audio>
-  <div id="music-toast" class="hide" role="status">Chạm màn hình để bật nhạc ♪</div>
+  <div id="music-toast" class="hide" role="button" tabindex="0" aria-label="Chạm để bật nhạc nền">Chạm màn hình để bật nhạc ♪</div>
 
   <!-- Thanh điều khiển -->
   <div id="hud">
@@ -418,8 +425,34 @@
       if (!bgMusic) return;
       let userMutedMusic = false;
       let audioUnlocked = false;
-      let isTryingPlay = false;
+      let sourceLoadFailed = false;
+      let latestAttemptId = 0;
+      let hasActiveBackgroundAttempt = false;
+
       bgMusic.volume = 0.72;
+      bgMusic.muted = false;
+      bgMusic.defaultMuted = false;
+      bgMusic.autoplay = true;
+
+      // Theo dõi lỗi tải nguồn nhạc ở thẻ <source> cuối cùng
+      const sources = bgMusic.querySelectorAll('source');
+      const lastSource = sources.length > 0 ? sources[sources.length - 1] : null;
+      if (lastSource) {
+        lastSource.addEventListener('error', () => {
+          sourceLoadFailed = true;
+          if (!isActuallyPlaying() && !userMutedMusic) {
+            showToast('Đặt file nhạc .mp3 cùng thư mục index.html để phát ♪', 0);
+          }
+        });
+      }
+
+      const GESTURE_EVENTS = ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown', 'wheel'];
+      const AUTO_EVENTS = ['canplay', 'canplaythrough', 'loadeddata'];
+      const WINDOW_AUTO_EVENTS = ['load', 'pageshow', 'focus'];
+
+      function isActuallyPlaying() {
+        return !bgMusic.paused && !bgMusic.muted;
+      }
 
       function updateMusicUI(isPlaying) {
         if (btnMusic) {
@@ -431,71 +464,165 @@
       }
 
       function removeUnlockListeners() {
-        window.removeEventListener('pointerdown', unlockOnFirstGesture, true);
-        window.removeEventListener('touchend', unlockOnFirstGesture, true);
-        window.removeEventListener('click', unlockOnFirstGesture, true);
-        window.removeEventListener('keydown', unlockOnFirstGesture, true);
+        for (const ev of GESTURE_EVENTS) {
+          window.removeEventListener(ev, unlockOnFirstGesture, true);
+        }
       }
 
-      async function tryPlayMusic(fromButton = false) {
-        if (userMutedMusic && !fromButton) return;
-        if (isTryingPlay) return;
-        isTryingPlay = true;
-        try {
-          await bgMusic.play();
-          audioUnlocked = true;
-          updateMusicUI(true);
-          removeUnlockListeners();
-        } catch (err) {
-          updateMusicUI(false);
-          const msg = err && err.name === 'NotSupportedError'
-            ? 'Đặt file nhạc .mp3 cùng thư mục index.html để phát ♪'
-            : 'Chạm màn hình để bật nhạc ♪';
-          if (fromButton) {
-            showToast(msg, 3600);
-          } else {
-            showToast(msg, 0);
-          }
-        } finally {
-          isTryingPlay = false;
+      function removeAutoRetryListeners() {
+        for (const ev of AUTO_EVENTS) {
+          bgMusic.removeEventListener(ev, retryAutoPlay);
         }
+        for (const ev of WINDOW_AUTO_EVENTS) {
+          window.removeEventListener(ev, retryAutoPlay);
+        }
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+
+      function cleanupAllAutoListeners() {
+        removeUnlockListeners();
+        removeAutoRetryListeners();
+      }
+
+      function handlePlayError(err, fromButton, attemptId) {
+        // Bỏ qua kết quả lỗi cũ nếu nhạc đã phát thành công hoặc đã có lượt thử mới hơn
+        if (attemptId !== latestAttemptId || isActuallyPlaying()) return;
+        if (err && err.name === 'AbortError' && !fromButton) return;
+        updateMusicUI(false);
+        const missingFile = sourceLoadFailed || (err && err.name === 'NotSupportedError');
+        const msg = missingFile
+          ? 'Đặt file nhạc .mp3 cùng thư mục index.html để phát ♪'
+          : 'Chạm màn hình để bật nhạc ♪';
+        showToast(msg, fromButton ? 3600 : 0);
+      }
+
+      function tryPlayMusic({ fromButton = false, fromGesture = false } = {}) {
+        if (userMutedMusic && !fromButton) return;
+        if (isActuallyPlaying()) {
+          audioUnlocked = true;
+          cleanupAllAutoListeners();
+          updateMusicUI(true);
+          return;
+        }
+        // Không bỏ qua thao tác người dùng kể cả khi đang có lượt tự phát chạy nền
+        if (!fromButton && !fromGesture && hasActiveBackgroundAttempt) return;
+
+        bgMusic.muted = false;
+        bgMusic.volume = 0.72;
+        const attemptId = ++latestAttemptId;
+        if (!fromButton && !fromGesture) hasActiveBackgroundAttempt = true;
+
+        let playPromise;
+        try {
+          playPromise = bgMusic.play();
+        } catch (err) {
+          if (!fromButton && !fromGesture) hasActiveBackgroundAttempt = false;
+          handlePlayError(err, fromButton, attemptId);
+          return;
+        }
+
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (!fromButton && !fromGesture) hasActiveBackgroundAttempt = false;
+              if (userMutedMusic) {
+                bgMusic.pause();
+                return;
+              }
+              audioUnlocked = true;
+              sourceLoadFailed = false;
+              cleanupAllAutoListeners();
+              updateMusicUI(true);
+            })
+            .catch((err) => {
+              if (!fromButton && !fromGesture) hasActiveBackgroundAttempt = false;
+              handlePlayError(err, fromButton, attemptId);
+            });
+        } else {
+          if (!fromButton && !fromGesture) hasActiveBackgroundAttempt = false;
+          if (isActuallyPlaying()) {
+            audioUnlocked = true;
+            cleanupAllAutoListeners();
+            updateMusicUI(true);
+          }
+        }
+      }
+
+      function retryAutoPlay() {
+        if (userMutedMusic || audioUnlocked || isActuallyPlaying()) return;
+        tryPlayMusic({ fromButton: false, fromGesture: false });
+      }
+
+      function onVisibilityChange() {
+        if (!document.hidden) retryAutoPlay();
       }
 
       function unlockOnFirstGesture(e) {
         if (userMutedMusic || audioUnlocked) {
-          removeUnlockListeners();
+          cleanupAllAutoListeners();
           return;
         }
-        if (e.target && e.target.closest && e.target.closest('#btn-music')) return;
-        tryPlayMusic(false);
+        const target = e && e.target;
+        if (target && target.closest && (target.closest('#btn-music') || target.closest('#music-toast'))) return;
+        tryPlayMusic({ fromButton: false, fromGesture: true });
       }
 
-      window.addEventListener('pointerdown', unlockOnFirstGesture, true);
-      window.addEventListener('touchend', unlockOnFirstGesture, true);
-      window.addEventListener('click', unlockOnFirstGesture, true);
-      window.addEventListener('keydown', unlockOnFirstGesture, true);
+      function handleManualEnable() {
+        userMutedMusic = false;
+        tryPlayMusic({ fromButton: true, fromGesture: true });
+      }
+
+      for (const ev of GESTURE_EVENTS) {
+        window.addEventListener(ev, unlockOnFirstGesture, { capture: true, passive: true });
+      }
+      for (const ev of AUTO_EVENTS) {
+        bgMusic.addEventListener(ev, retryAutoPlay);
+      }
+      for (const ev of WINDOW_AUTO_EVENTS) {
+        window.addEventListener(ev, retryAutoPlay);
+      }
+      document.addEventListener('visibilitychange', onVisibilityChange);
 
       if (btnMusic) {
         btnMusic.addEventListener('click', () => {
-          if (bgMusic.paused) {
-            userMutedMusic = false;
-            tryPlayMusic(true);
+          if (bgMusic.paused || bgMusic.muted) {
+            handleManualEnable();
           } else {
             userMutedMusic = true;
             bgMusic.pause();
+            cleanupAllAutoListeners();
             updateMusicUI(false);
             hideToast();
           }
         });
       }
 
-      bgMusic.addEventListener('play', () => updateMusicUI(true));
+      if (musicToast) {
+        musicToast.addEventListener('click', handleManualEnable);
+        musicToast.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleManualEnable();
+          }
+        });
+      }
+
+      bgMusic.addEventListener('play', () => updateMusicUI(isActuallyPlaying()));
+      bgMusic.addEventListener('playing', () => {
+        if (isActuallyPlaying()) {
+          audioUnlocked = true;
+          sourceLoadFailed = false;
+          cleanupAllAutoListeners();
+          updateMusicUI(true);
+        }
+      });
+      bgMusic.addEventListener('volumechange', () => updateMusicUI(isActuallyPlaying()));
       bgMusic.addEventListener('pause', () => {
         if (!bgMusic.ended) updateMusicUI(false);
       });
 
       // Tự thử phát ngay khi mở link GitHub Pages
-      tryPlayMusic(false);
+      tryPlayMusic({ fromButton: false, fromGesture: false });
     }
 
     initMusicPlayer();
